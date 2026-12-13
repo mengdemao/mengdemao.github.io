@@ -1331,6 +1331,51 @@ Caught: [Error 1001] negative value not allowed (code 1001)
 Processing 10
 ```
 
+## C++ fibonacci数列
+
+```c++
+#include <iostream>
+
+using namespace std;
+#define ETL_CONSTANT const
+namespace etl
+{
+  template <size_t Value>
+  struct fibonacci
+  {
+    static ETL_CONSTANT size_t value = fibonacci<Value - 1>::value + fibonacci<Value - 2>::value;
+  };
+
+  template <>
+  struct fibonacci<1>
+  {
+    static ETL_CONSTANT size_t value = 1UL;
+  };
+
+  //***************************************************************************
+  // Specialisation for Value = 0
+  //***************************************************************************
+  template <>
+  struct fibonacci<0>
+  {
+    static ETL_CONSTANT size_t value = 0UL;
+  };
+
+  template <size_t Value>
+  ETL_CONSTANT size_t fibonacci<Value>::value;
+
+  template <size_t Value>
+  inline constexpr size_t fibonacci_v = fibonacci<Value>::value;
+}
+
+
+int main()
+{
+    std::cout << etl::fibonacci<12>::value << std::endl;
+  	std::cout << etl::fibonacci_v<12> << std::endl;
+}
+```
+
 ## 补充知识
 
 ### 原始字符串(R表示法)
