@@ -1153,6 +1153,184 @@ D:\work\test\obj\x64\Debug\obj.exe (进程 19444)已退出，代码为 0。
 
 ### 成员初始化列表
 
+## C++异常原理分析
+C++ 异常处理的原理，可以概括为：**编译器与运行时库协同，通过“表驱动”的方式实现零开销的正常路径和代价较高的异常路径，核心是两阶段栈展开**。下面从几个层面拆解这个机制。
+
+---
+
+### 1. 基本流程（表象）
+```cpp
+try {
+    Foo f;          // ① 进入 try 块
+    throw MyEx();   // ② 抛出异常
+} catch (const MyEx& e) {
+    // ③ 匹配处理
+}
+```
+- **throw**：创建异常对象（可能发生拷贝/移动），然后**立即**从当前位置“跳出”，沿着调用链向上寻找匹配的 `catch`。
+- **栈展开**：在寻找过程中，会依次销毁从 throw 点到 catch 点之间的所有局部对象（如 `f` 的析构）。
+- **catch**：找到类型兼容的 `catch` 后，进入处理块；找不到则调用 `std::terminate` 结束程序。
+
+---
+
+### 2. 底层实现：两阶段栈展开
+现代 C++ 实现（如 GCC/Clang 的 Itanium ABI，MSVC 的 SEH）普遍采用**表驱动 + 两阶段展开**：
+
+- **阶段一：搜索阶段（Search Phase）**
+  运行时从抛出点开始，顺着调用栈**向上**逐帧查找。
+  每到一个栈帧，通过编译器生成的描述表，寻找能捕获该异常类型的 `catch` 语句。
+  **此阶段不执行任何析构函数**，只是看有没有匹配的处理器。
+
+  这样设计的好处是：如果最终发现没有可匹配的 `catch`，就不需要执行昂贵的栈展开，可以直接调用 `std::terminate`，避免在“注定要终止”的程序中再执行资源清理。
+
+- **阶段二：清理阶段（Cleanup Phase）**
+  一旦在某个栈帧找到了匹配的 `catch`，运行时就会**重新**从抛出点开始，再次向上扫描栈帧。
+  这一次，它会真正执行所有沿途局部对象的析构函数（即“清理”），直到抵达匹配 `catch` 所在的函数。
+  控制权随后转移到 `catch` 块中。
+
+---
+
+### 3. “表驱动”与零开销
+为了支持上述过程，编译器会为每个函数生成一组只读的**异常处理表**，通常放在 ELF 的 `.eh_frame`、`.gcc_except_table` 或 PE 的 `.xdata` 等节中。这些表包含：
+
+- **CFI（调用帧信息）**：记录如何恢复被调用保存的寄存器、返回地址、栈指针等，是栈展开的基础。
+- **LSDA（语言专用数据区）**：描述该函数中的 `try/catch` 结构、哪些区域需要析构、析构函数地址、可以捕获的类型列表（基于 RTTI 的 `type_info`）等。
+
+**为什么叫“零开销”？**
+因为所有这些表都是编译期生成的静态数据，**函数正常执行时完全不会访问它们**。正常执行路径上不增加任何额外的指令（无需像过去 `setjmp/longjmp` 模型那样注册/注销处理器），唯一额外成本就是可能阻止某些跨函数优化，以及二进制体积略大。这被称为“零开销异常”（Zero-Cost Exception）。
+
+---
+
+### 4. 关键运行过程（以 Itanium C++ ABI 为例）
+
+当执行 `throw Exc();` 时：
+
+1. 调用 `__cxa_allocate_exception(sizeof(Exc))` 从堆（或紧急缓冲区）分配异常存储。
+2. 构造异常对象（移动或复制），然后调用 `__cxa_throw`。
+3. `__cxa_throw` 内部调用 `_Unwind_RaiseException`，启动栈展开。
+4. `_Unwind_RaiseException` 使用栈帧信息和 LSDA，逐帧调用 **人格函数（personality routine）**，如 `__gxx_personality_v0`。
+   - 搜索阶段：人格函数根据 LSDA 判断当前帧是否有匹配的 `catch`，并返回“找到”或“继续”。
+   - 清理阶段：人格函数返回需要运行哪些析构器，展开器执行后再继续向上。
+5. 到达匹配 `catch` 的栈帧后，控制转入 `catch` 块，同时调用 `__cxa_begin_catch` 获取异常对象的引用。
+6. `catch` 块结束时调用 `__cxa_end_catch` 销毁异常对象。
+
+---
+
+### 5. 异常对象的内存管理
+- **分配**：异常对象通常分配在堆上（或线程局部紧急缓冲区），由 `__cxa_allocate_exception` 负责。
+- **复制**：`throw` 表达式产生的临时对象会被**复制或移动**到这块内存；C++ 标准保证 catch 引用可以绑定到这个独立的对象。
+- **生命周期**：直到最后一个 `catch` 退出（或通过 `rethrow` 消失）时，异常对象才被释放。这保证了跨多个 `catch`（重新抛出）时对象依然有效。
+
+---
+
+### 6. `noexcept` 与优化
+声明函数为 `noexcept` 相当于向编译器承诺该函数不会抛出异常。编译器可以：
+- 省略为该函数生成异常清理/展开表，减小二进制体积。
+- 在调用该函数时放弃为栈展开准备元数据，从而更激进地优化。
+如果 `noexcept` 函数内部分抛出了异常，运行时将直接调用 `std::terminate`，无需进行栈展开。
+
+---
+
+### 7. 性能代价总结
+- **正常路径**：零额外指令，仅损失一些编译优化（因为异常存在的潜在控制流会影响别名分析、内联等）。
+- **抛出路径**：代价极高——需要查表、执行大量内存操作、运行析构函数、RTTI 类型匹配等，通常比返回错误码慢数百到数千倍。因此异常应**只用于处理真正的异常情况**，不应用于常规控制流。
+
+### 标准库异常相关函数与工具
+
+#### 1. 异常传播与存储（C++11+）
+| 函数/类型 | 用途 |
+|----------|------|
+| `std::exception_ptr` | 类型擦除的异常指针，可以保存任意异常对象 |
+| `std::current_exception()` | 在 `catch` 块中捕获当前异常并返回 `exception_ptr` |
+| `std::rethrow_exception(p)` | 重新抛出 `exception_ptr` 中保存的异常 |
+| `std::throw_with_nested(e)` | 抛出 `e`，同时将当前正在处理的异常（如果有）嵌套其中 |
+| `std::rethrow_if_nested(e)` | 若 `e` 含有嵌套异常则重新抛出该嵌套异常 |
+| `std::nested_exception` | 混入类，可捕获当前异常并存储为嵌套异常 |
+
+示例：将线程中的异常传递到主线程。
+```cpp
+std::exception_ptr eptr;
+std::thread t([&]{
+    try {
+        throw std::runtime_error("error in thread");
+    } catch (...) {
+        eptr = std::current_exception();
+    }
+});
+t.join();
+if (eptr) std::rethrow_exception(eptr);
+```
+
+#### 2. 终止处理
+| 函数 | 行为 |
+|------|------|
+| `std::terminate()` | 调用当前 terminate handler 后终止程序，默认调用 `std::abort()` |
+| `std::set_terminate(handler)` | 设置 terminate 处理器 |
+| `std::uncaught_exceptions()` | 返回当前线程处于异常传播中的栈帧数量（C++17），用于判断是否有未捕获的异常（替代已弃用的 `std::uncaught_exception()`） |
+
+**注意**：`std::unexpected` 和 `dynamic-exception-specification`（如 `throw(int)`) 在 C++17 中已完全移除。
+
+#### 3. 辅助函数
+- `std::get_terminate()`：获取当前 terminate 处理器。
+- 标准库中许多操作可抛出 `std::bad_alloc`、`std::bad_cast` 等。
+
+### 自定义异常
+```cxx
+#include <iostream>
+#include <exception>
+#include <string>
+#include <vector>
+
+// 自定义异常：带错误码和可选的详细信息
+class AppException : public std::exception {
+public:
+    AppException(int code, const std::string& desc)
+        : code_(code), msg_("[Error " + std::to_string(code) + "] " + desc) {}
+
+    const char* what() const noexcept override {
+        return msg_.c_str();
+    }
+
+    int code() const noexcept { return code_; }
+
+private:
+    int code_;
+    std::string msg_;
+};
+
+void process(int value) {
+    if (value < 0)
+        throw AppException(1001, "negative value not allowed");
+    if (value == 0)
+        throw AppException(1002, "zero value is invalid");
+    std::cout << "Processing " << value << '\n';
+}
+
+int main() {
+    std::vector<int> inputs {5, 0, -3, 10};
+
+    for (int v : inputs) {
+        try {
+            process(v);
+        } catch (const AppException& e) {
+            std::cerr << "Caught: " << e.what()
+                      << " (code " << e.code() << ")\n";
+        } catch (const std::exception& e) {
+            std::cerr << "Standard exception: " << e.what() << '\n';
+        }
+    }
+
+    return 0;
+}
+```
+
+```shell
+Processing 5
+Caught: [Error 1002] zero value is invalid (code 1002)
+Caught: [Error 1001] negative value not allowed (code 1001)
+Processing 10
+```
+
 ## 补充知识
 
 ### 原始字符串(R表示法)
